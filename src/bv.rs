@@ -157,6 +157,69 @@ macro_rules! impl_bv {
               }
         }
 
+        impl Bv {
+            // Prefixes of lengths 1, 4, 10, 20 and 35 test degree 0 through 4.
+            // See docs/bv-mba.md for the all-width certificate.
+            #[rustfmt::skip]
+            const MBA_POINTS: [(u8, u8); 35] = [
+                (0,0), (1,0), (0,1), (1,1),
+                (2,0), (1,2), (3,2), (0,2), (2,3), (2,2),
+                (3,0), (2,1), (3,1), (1,4), (5,6), (5,4), (0,3), (1,3), (4,5), (3,3),
+                (4,0), (4,1), (5,1), (2,4), (6,5), (6,4), (2,5), (3,5), (9,10), (7,5),
+                (0,4), (1,5), (4,6), (5,7), (4,4),
+            ];
+
+            fn mba_degree(expr: &[Self], vars: &mut Vec<Symbol>) -> Option<usize> {
+                // A bitwise atom applies the same Boolean function independently at every bit.
+                let mut info: Vec<(usize, bool)> = Vec::with_capacity(expr.len());
+                for node in expr {
+                    let (degree, bitwise) = match node {
+                        Self::Var(v) => {
+                            if !vars.contains(v) {
+                                if vars.len() == 2 { return None; }
+                                vars.push(*v);
+                            }
+                            (1, true)
+                        }
+                        Self::Lit(c) => (0, *c == BV::ZERO || *c == BV::ALL_ONES),
+                        Self::Neg(a) => (info[usize::from(*a)].0, false),
+                        // ~p = -1-p for any word polynomial.
+                        Self::Not(a) => info[usize::from(*a)],
+                        Self::Add([a,b]) | Self::Sub([a,b]) =>
+                            (info[usize::from(*a)].0.max(info[usize::from(*b)].0), false),
+                        Self::Mul([a,b]) => (info[usize::from(*a)].0 + info[usize::from(*b)].0, false),
+                        Self::And([a,b]) | Self::Or([a,b]) | Self::Xor([a,b])
+                            if info[usize::from(*a)].1 && info[usize::from(*b)].1 => (1, true),
+                        _ => return None,
+                    };
+                    if degree > 4 { return None; }
+                    info.push((degree, bitwise));
+                }
+                info.last().map(|entry| entry.0)
+            }
+
+            fn mba_values(expr: &[Self], vars: &[Symbol], points: &[(u8, u8)]) -> CVec<Self> {
+                let mut values: Vec<CVec<Self>> = Vec::with_capacity(expr.len());
+                for node in expr {
+                    let row = match node {
+                        Self::Var(v) => points.iter().map(|&(x, y)| {
+                            Some(BV::new(u128::from(if *v == vars[0] { x } else { y })))
+                        }).collect(),
+                        _ => node.eval(points.len(), |id| &values[usize::from(*id)]),
+                    };
+                    values.push(row);
+                }
+                values.pop().unwrap()
+            }
+
+            fn mba_equal(lhs: &[Self], rhs: &[Self]) -> Option<bool> {
+                let mut vars = Vec::with_capacity(2);
+                let d = Self::mba_degree(lhs, &mut vars)?.max(Self::mba_degree(rhs, &mut vars)?);
+                let points = &Self::MBA_POINTS[..[1, 4, 10, 20, 35][d]];
+                Some(Self::mba_values(lhs, &vars, points) == Self::mba_values(rhs, &vars, points))
+            }
+        }
+
         impl SynthLanguage for Bv {
             type Constant = BV;
 
@@ -266,12 +329,17 @@ macro_rules! impl_bv {
                     buf.pop().unwrap()
                 }
 
+                let left = Self::instantiate(lhs);
+                let right = Self::instantiate(rhs);
+                if let Some(equal) = Self::mba_equal(left.as_ref(), right.as_ref()) {
+                    return if equal { ValidationResult::Valid } else { ValidationResult::Invalid };
+                }
                 let mut cfg = z3::Config::new();
                 cfg.set_timeout_msec(1000);
                 let ctx = z3::Context::new(&cfg);
                 let solver = z3::Solver::new(&ctx);
-                let lexpr = egg_to_z3(&ctx, Self::instantiate(lhs).as_ref());
-                let rexpr = egg_to_z3(&ctx, Self::instantiate(rhs).as_ref());
+                let lexpr = egg_to_z3(&ctx, left.as_ref());
+                let rexpr = egg_to_z3(&ctx, right.as_ref());
                 solver.assert(&lexpr._eq(&rexpr).not());
                 match solver.check() {
                     SatResult::Sat => ValidationResult::Invalid,
