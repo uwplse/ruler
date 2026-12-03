@@ -73,3 +73,14 @@ pub mod test {
         logger::write_bv_derivability(domain, gen, gen_time, ported_bv4_rules)
     }
 }
+
+#[test]
+fn validate_wide_literals() {
+    let left = "(+ ?x 18446744073709551616)".parse().unwrap();
+    let right = "?x".parse().unwrap();
+    assert!(matches!(Bv::validate(&left, &right), ValidationResult::Invalid));
+
+    let left = "(>> 18446744073709551616 64)".parse().unwrap();
+    let right = "1".parse().unwrap();
+    assert!(matches!(Bv::validate(&left, &right), ValidationResult::Valid));
+}
